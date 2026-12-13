@@ -15,6 +15,7 @@
   section { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
   h2 { margin:0 0 10px; font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--dim); }
   button, select, .file { font:inherit; color:var(--txt); background:#2a2e38; border:1px solid var(--line); border-radius:8px; padding:8px 12px; cursor:pointer; }
+  button[aria-pressed=true] { background:var(--acc); color:#1b1200; border-color:var(--acc); font-weight:600; }
   button.primary { background:var(--acc); color:#1b1200; border-color:var(--acc); font-weight:600; }
   select { width:100%; margin-bottom:8px; }
   .file { display:inline-block; margin:0 6px 6px 0; }
@@ -57,7 +58,9 @@
       <label class="sl">Reverb <input type="range" id="reverb" min="0" max="1" step="0.01" value="0.2"></label>
       <label class="sl">Brilho <input type="range" id="tone" min="0" max="1" step="0.01" value="1"></label>
       <label class="sl">Oitava <input type="range" id="octave" min="1" max="6" step="1" value="4"></label>
+      <button id="latch" aria-pressed="false">Sustain fixo: desligado</button>
       <button id="panic">Parar tudo</button>
+      <div class="status" id="latency"></div>
     </section>
   </div>
 
@@ -74,14 +77,19 @@ const noteName = n => NOTE[n % 12] + (Math.floor(n / 12) - 1);
 /* ---------- estado ---------- */
 const voices = new Map();     // nota -> vozes soando
 const held = new Set();       // notas com a tecla pressionada
-let sustain = false, bend = 0;
+let pedal = false, latch = false, bend = 0;   // sustain: pedal/espaço ou botão fixo
 
 /* ---------- áudio ---------- */
 let ctx, master, toneFilter, wet, lfo, lfoGain;
 function audio() {
   if (ctx) { if (ctx.state !== 'running') ctx.resume(); return ctx; }
-  ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
-  const comp = ctx.createDynamicsCompressor();
+  ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 0 });
+  const pre = ctx.createGain(), clip = ctx.createWaveShaper();
+  pre.gain.value = 0.5;
+  clip.curve = Float32Array.from({ length: 2049 }, (_, i) => {
+    const y = (i - 1024) / 512, m = Math.abs(y);
+    return m <= 0.7 ? y : Math.sign(y) * (0.7 + 0.3 * Math.tanh((m - 0.7) / 0.3));
+  });
   master = ctx.createGain();
   toneFilter = ctx.createBiquadFilter();
   toneFilter.type = 'lowpass';
@@ -96,13 +104,19 @@ function audio() {
   wet = ctx.createGain();
   toneFilter.connect(master);
   toneFilter.connect(conv).connect(wet).connect(master);
-  master.connect(comp).connect(ctx.destination);
+  master.connect(pre).connect(clip).connect(ctx.destination);
   lfo = ctx.createOscillator(); lfo.frequency.value = 5.5;
   lfoGain = ctx.createGain(); lfoGain.gain.value = 0;
   lfo.connect(lfoGain); lfo.start();
   applySliders();
+  ctx.onstatechange = showLatency;
   ctx.resume();
+  setTimeout(showLatency, 500);
   return ctx;
+}
+function showLatency() {
+  const ms = ((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000;
+  if (ms > 0) $('latency').textContent = 'Atraso de áudio estimado: ' + Math.round(ms) + ' ms';
 }
 function applySliders() {
   if (!ctx) return;
@@ -288,6 +302,13 @@ function select(value) {
   $('instrument').value = value;
   const [type, key] = value.split(':');
   current = { type, key };
+  if (type === 'sf2') preload(font.presets[+key]);
+}
+function preload(preset) {
+  audio();
+  for (let note = 0; note < 128; note++)
+    for (const vel of [20, 50, 80, 100, 127])
+      preset.regions(note, vel).forEach(r => sf2Buffer(font, r.id, r.s));
 }
 Object.keys(SYNTHS).forEach(n => addOption(n, 'synth:' + n, 'Sintetizadores'));
 select('synth:Piano elétrico');
@@ -349,7 +370,7 @@ function noteOn(note, vel = 0.8) {
 function noteOff(note) {
   held.delete(note);
   paint(note, false);
-  if (!sustain) stopNote(note);
+  if (!pedal && !latch) stopNote(note);
 }
 function stopNote(note, fast) {
   const list = voices.get(note);
@@ -364,12 +385,15 @@ function stopNote(note, fast) {
     v.sources.forEach(s => s.stop(t + r * 1.5 + 0.02));
   }
 }
+function releaseSustained() {
+  if (!pedal && !latch) [...voices.keys()].filter(n => !held.has(n)).forEach(n => stopNote(n));
+}
 function setSustain(on) {
-  sustain = on;
-  if (!on) [...voices.keys()].filter(n => !held.has(n)).forEach(n => stopNote(n));
+  pedal = on;
+  releaseSustained();
 }
 function panic() {
-  sustain = false;
+  pedal = false;
   [...voices.keys()].forEach(n => stopNote(n, true));
   held.clear();
   document.querySelectorAll('.k.on').forEach(k => k.classList.remove('on'));
@@ -466,13 +490,21 @@ addEventListener('keydown', e => {
   noteOn(note);
 });
 addEventListener('keyup', e => {
-  if (e.code === 'Space') { setSustain(false); return; }
+  if (e.code === 'Space') { e.preventDefault(); setSustain(false); return; }
   if (down.has(e.code)) { noteOff(down.get(e.code)); down.delete(e.code); }
 });
 addEventListener('blur', () => { down.clear(); panic(); });
 
 ['volume', 'reverb', 'tone'].forEach(id => $(id).oninput = applySliders);
 $('panic').onclick = panic;
+$('latch').onclick = e => {
+  latch = !latch;
+  e.target.setAttribute('aria-pressed', latch);
+  e.target.textContent = 'Sustain fixo: ' + (latch ? 'ligado' : 'desligado');
+  e.target.blur();
+  releaseSustained();
+};
+['pointerdown', 'keydown'].forEach(type => addEventListener(type, audio, { once: true, capture: true }));
 </script>
 </body>
 </html>
